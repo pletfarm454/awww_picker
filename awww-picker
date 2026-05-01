@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""
+vibe-coded because im lazy tested on arch with hyprland
+awww-picker
+ur gonna need to bind ~/.config/hypr/wallpaper.sh in hyprland config
+INSTALL (run once, copies itself + creates launcher):
+    python3 awww-picker.py --install
+
+RUN:
+    ~/.config/hypr/wallpaper.sh
+  or directly:
+    python3 awww-picker.py
+
+DEPS:
+    sudo pacman -S gtk4 libadwaita python-gobject python-pillow awww
+"""
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gsk", "4.0")
+from gi.repository import Gtk, Adw, GLib, GdkPixbuf, Gdk, Gio, Gsk, Graphene
+
+import os, sys, math, re, threading, tempfile, subprocess, shutil
+from pathlib import Path
+from PIL import Image
+
+# ─── tunables ────────────────────────────────────────────────────────────────
+WALL_DIR   = Path.home() / "wallpapers" / "walls"
+SUPPORTED  = {".jpg", ".jpeg", ".png"}
+THUMB_W    = 310
+THUMB_H    = 185
+CARD_STEP  = THUMB_W + 36          # centre-to-centre distance
+SCALE_SEL  = 1.22
+SCALE_ADJ  = 0.88                  # ±1
+SCALE_FAR  = 0.68                  # ±2+
+ALPHA_SEL  = 1.00
+ALPHA_ADJ  = 0.50
+ALPHA_FAR  = 0.18
+SPRING_K   = 24.0                  # stiffness
+SPRING_D   =  7.0                  # damping — lower = more bounce
+WIN_W, WIN_H = 1280, 360
+
+# ─── thumbnail ───────────────────────────────────────────────────────────────
+
+def make_thumb(path: Path) -> "GdkPixbuf.Pixbuf | None":
+    try:
+        img = Image.open(path).convert("RGB")
+        r   = max(THUMB_W / img.width, THUMB_H / img.height)
+        nw, nh = int(img.width * r), int(img.height * r)
+        img = img.resize((nw, nh), Image.LANCZOS)
+        l, t = (nw - THUMB_W) // 2, (nh - THUMB_H) // 2
+        img = img.crop((l, t, l + THUMB_W, t + THUMB_H))
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            img.save(f.name); tmp = f.name
+        pb = GdkPixbuf.Pixbuf.new_from_file(tmp)
+        os.unlink(tmp)
+        return pb
+    except Exception as e:
+        print(f"thumb {path.name}: {e}", file=sys.stderr)
+        return None
+
+# ─── carousel ────────────────────────────────────────────────────────────────
+
+class Carousel(Gtk.Widget):
+    """
+    Looping drum-spin carousel.
+    - Selected card always rendered at window centre.
+    - Spring physics: smooth deceleration with slight bounce.
+    - Infinite loop in both directions.
+    """
+
+    def __init__(self, paths: list, on_pick):
+        super().__init__()
+        self._paths   = paths
+        self._n       = len(paths)
+        self._on_pick = on_pick
+
+        self._pos     = 0.0     # current render position (fractional index)
+        self._target  = 0.0     # spring target
+        self._vel     = 0.0     # spring velocity
+
+        self._thumbs: dict  = {}   # i -> Pixbuf | None
+        self._loading: set  = set()
+        self._textures: dict = {}  # i -> Gdk.Texture (cached from pixbuf)
+
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.set_focusable(True)
+        self.set_overflow(Gtk.Overflow.HIDDEN)
+
+        self.add_controller(self._make_key())
+        self.add_controller(self._make_scroll())
+        self.add_controller(self._make_click())
+
+        self.add_tick_callback(self._tick)
+        GLib.idle_add(self._preload_initial)
+        GLib.idle_add(self.grab_focus)
+
+    # ── controllers ──────────────────────────────────────────────────────────
+
+    def _make_key(self):
+        c = Gtk.EventControllerKey()
+        c.connect("key-pressed", self._on_key)
+        return c
+
+    def _make_scroll(self):
+        c = Gtk.EventControllerScroll()
+        c.set_flags(
+            Gtk.EventControllerScrollFlags.HORIZONTAL |
+            Gtk.EventControllerScrollFlags.VERTICAL
+        )
+        c.connect("scroll", self._on_scroll)
+        return c
+
+    def _make_click(self):
+        c = Gtk.GestureClick()
+        c.connect("pressed", self._on_click)
+        return c
+
+    def _on_key(self, _, kv, _kc, _mod):
+        if kv in (Gdk.KEY_Right, Gdk.KEY_l, Gdk.KEY_d):
+            self._nudge(+1); return True
+        if kv in (Gdk.KEY_Left, Gdk.KEY_h, Gdk.KEY_a):
+            self._nudge(-1); return True
+        if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self._on_pick(self._paths[self._centre()]); return True
+        if kv == Gdk.KEY_Escape:
+            self.get_root().close(); return True
+        return False
+
+    def _on_scroll(self, _, dx, dy):
+        delta = dx if abs(dx) > abs(dy) else dy
+        self._target += delta
+        return True
+
+    def _on_click(self, gest, n_press, x, y):
+        w = self.get_width()
+        cx = w / 2
+        frac  = self._pos - round(self._pos)
+        base  = round(self._pos)
+        for slot in range(-5, 6):
+            dist  = slot - frac
+            scale = self._scale(abs(dist))
+            tw    = THUMB_W * scale
+            th    = THUMB_H * scale
+            sx    = cx + dist * CARD_STEP - tw / 2
+            sy    = self.get_height() / 2 - th / 2
+            if sx <= x <= sx + tw and sy <= y <= sy + th:
+                if slot == 0 and n_press >= 2:
+                    self._on_pick(self._paths[self._centre()])
+                else:
+                    self._nudge(slot)
+                return
+
+    # ── navigation ───────────────────────────────────────────────────────────
+
+    def _nudge(self, delta: int):
+        self._target = round(self._target) + delta
+
+    def _centre(self) -> int:
+        return int(round(self._pos)) % self._n
+
+    # ── spring tick ───────────────────────────────────────────────────────────
+
+    def _tick(self, _, _fc):
+        dt    = 0.016
+        diff  = self._target - self._pos
+        accel = SPRING_K * diff - SPRING_D * self._vel
+        self._vel += accel * dt
+        self._pos += self._vel * dt
+        self.queue_draw()
+        # preload nearby
+        ci = self._centre()
+        for off in range(-3, 4):
+            self._load_thumb((ci + off) % self._n)
+        return True
+
+    # ── thumb loading ─────────────────────────────────────────────────────────
+
+    def _preload_initial(self):
+        for i in range(min(7, self._n)):
+            self._load_thumb(i)
+        return False
+
+    def _load_thumb(self, i: int):
+        if i in self._thumbs or i in self._loading:
+            return
+        self._loading.add(i)
+        p = self._paths[i]
+        def _bg():
+            pb = make_thumb(p)
+            GLib.idle_add(self._got_thumb, i, pb)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _got_thumb(self, i, pb):
+        self._thumbs[i] = pb
+        if pb:
+            self._textures[i] = Gdk.Texture.new_for_pixbuf(pb)
+        self._loading.discard(i)
+        self.queue_draw()
+        return False
+
+    # ── interpolation helpers ─────────────────────────────────────────────────
+
+    def _scale(self, dist: float) -> float:
+        if dist <= 1.0:
+            t = 1.0 - dist
+            return SCALE_ADJ + (SCALE_SEL - SCALE_ADJ) * t
+        t = max(0.0, 2.0 - dist)
+        return SCALE_FAR + (SCALE_ADJ - SCALE_FAR) * t
+
+    def _alpha(self, dist: float) -> float:
+        if dist <= 1.0:
+            t = 1.0 - dist
+            return ALPHA_ADJ + (ALPHA_SEL - ALPHA_ADJ) * t
+        return max(ALPHA_FAR, ALPHA_ADJ - (dist - 1.0) * 0.28)
+
+    # ── snapshot (draw) ───────────────────────────────────────────────────────
+
+    def do_snapshot(self, snap: Gtk.Snapshot):
+        w  = self.get_width()
+        h  = self.get_height()
+        cx = w / 2
+        cy = h / 2
+
+        frac = self._pos - round(self._pos)
+        base = int(round(self._pos))
+
+        # paint far-to-near so centre card is on top
+        slots = sorted(range(-5, 6), key=lambda s: -abs(s - frac))
+
+        for slot in slots:
+            real_i = (base + slot) % self._n
+            dist   = abs(slot - frac)
+            if dist > 4.8:
+                continue
+
+            scale  = self._scale(dist)
+            alpha  = self._alpha(dist)
+            tw     = THUMB_W * scale
+            th     = THUMB_H * scale
+            sx     = cx + (slot - frac) * CARD_STEP - tw / 2
+            sy     = cy - th / 2
+            radius = 13.0 * scale
+
+            rect = Graphene.Rect()
+            rect.init(sx, sy, tw, th)
+
+            rr = Gsk.RoundedRect()
+            rr.init_from_rect(rect, radius)
+
+            snap.save()
+            snap.push_opacity(alpha)
+            snap.push_rounded_clip(rr)
+
+            tex = self._textures.get(real_i)
+            if tex:
+                snap.append_texture(tex, rect)
+            else:
+                c = Gdk.RGBA(); c.red=0.10; c.green=0.10; c.blue=0.13; c.alpha=1.0
+                snap.append_color(c, rect)
+
+            snap.pop()  # clip
+
+            # glow ring on selected
+            if dist < 0.45:
+                ring_col = Gdk.RGBA()
+                ring_col.red=0.50; ring_col.green=0.72; ring_col.blue=1.0; ring_col.alpha=0.85
+                bw = 2.5
+                snap.append_border(rr, [bw,bw,bw,bw], [ring_col,ring_col,ring_col,ring_col])
+
+            snap.pop()  # opacity
+            snap.restore()
+
+# ─── window ───────────────────────────────────────────────────────────────────
+
+class PickerWindow(Adw.ApplicationWindow):
+    def __init__(self, app, paths):
+        super().__init__(application=app)
+        self.set_title("wallpaper")
+        self.set_default_size(WIN_W, WIN_H)
+        self.set_resizable(False)
+        self._applying = False
+        self._paths = paths
+        self._load_css()
+        self._build()
+
+    def _load_css(self):
+        css = b"""
+        window   { background: #09090c; }
+        .bar     { padding: 0 18px 10px 18px; }
+        .hint    { color: rgba(160,160,185,0.28); font-family: monospace; font-size: 11px; }
+        .status  { color: rgba(140,200,255,0.75); font-family: monospace; font-size: 11px; }
+        """
+        p = Gtk.CssProvider()
+        p.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), p,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def _build(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_content(root)
+
+        self._car = Carousel(self._paths, self._pick)
+        self._car.set_vexpand(True)
+        root.append(self._car)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        bar.add_css_class("bar")
+        hint = Gtk.Label(label="← →  navigate    Enter / double-click  apply    Esc  close")
+        hint.add_css_class("hint")
+        hint.set_hexpand(True); hint.set_xalign(0)
+        bar.append(hint)
+        self._lbl = Gtk.Label(label="")
+        self._lbl.add_css_class("status")
+        bar.append(self._lbl)
+        root.append(bar)
+
+    # ── apply ─────────────────────────────────────────────────────────────────
+
+    def _pick(self, path: Path):
+        if self._applying:
+            return
+        self._applying = True
+        self._lbl.set_label(f"✓ {path.name}")
+
+        p    = str(path)
+        home = str(Path.home())
+
+        # set wallpaper immediately so it feels instant
+        subprocess.Popen(
+            f"awww img {p!r} --transition-type grow --transition-fps 60 --transition-duration 0.4",
+            shell=True
+        )
+
+        # rest of theming in background — don't block UI
+        threading.Thread(target=self._theme, args=(path,), daemon=True).start()
+
+        # reset after short delay so user can pick another if they want
+        GLib.timeout_add(800, self._reset)
+
+    def _theme(self, path: Path):
+        sh = lambda cmd: subprocess.run(cmd, shell=True, capture_output=True)
+        p    = str(path)
+        home = str(Path.home())
+        cava = f"{home}/.config/cava/config"
+
+        sh(f"wal -i {p!r} -n -q")
+        sh(f"cp {home}/.cache/wal/colors-kitty.conf {home}/.config/kitty/current-theme.conf")
+        sh("kill -USR1 $(pgrep kitty) 2>/dev/null || true")
+
+        try:
+            txt = (Path(home) / ".cache/wal/colors.sh").read_text()
+            c1  = (re.search(r"color2='(#[0-9a-fA-F]+)'", txt) or [None,None])[1] or ""
+            c2  = (re.search(r"color3='(#[0-9a-fA-F]+)'", txt) or [None,None])[1] or ""
+            if c1: sh(f"sed -i \"s/^gradient_color_1 = .*/gradient_color_1 = '{c1}'/\" {cava}")
+            if c2: sh(f"sed -i \"s/^gradient_color_2 = .*/gradient_color_2 = '{c2}'/\" {cava}")
+        except Exception:
+            pass
+
+        sh("pkill -USR2 cava 2>/dev/null || true")
+        sh("pywalfox update")
+        sh("swaync-client --reload-css")
+        sh("pkill swayosd-server; swayosd-server &")
+        sh(f"cp {p!r} {home}/wallpapers/pywallpaper.jpg")
+        sh(f"notify-send -a System Wallpaper {path.name!r} -i {p!r}")
+
+    def _reset(self):
+        self._applying = False
+        self._lbl.set_label("")
+        return False
+
+    def _err(self, msg):
+        self._lbl.set_label(f"err: {msg}")
+        self._applying = False
+        return False
+
+
+# ─── app ──────────────────────────────────────────────────────────────────────
+
+class App(Adw.Application):
+    def __init__(self, paths):
+        super().__init__(application_id="io.github.awww_picker",
+                         flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self._paths = paths
+        self.connect("activate", lambda a: PickerWindow(a, self._paths).present())
+
+
+# ─── install mode ─────────────────────────────────────────────────────────────
+
+LAUNCHER = """\
+#!/bin/bash
+exec python3 "$HOME/.config/hypr/awww-picker.py" "$@"
+"""
+
+def install():
+    src  = Path(__file__).resolve()
+    dest = Path.home() / ".config/hypr/awww-picker.py"
+    sh   = Path.home() / ".config/hypr/wallpaper.sh"
+    shutil.copy2(src, dest)
+    dest.chmod(0o755)
+    sh.write_text(LAUNCHER)
+    sh.chmod(0o755)
+    print(f"installed → {dest}")
+    print(f"launcher  → {sh}")
+    print(f"run with  → ~/.config/hypr/wallpaper.sh")
+
+# ─── main ─────────────────────────────────────────────────────────────────────
+
+LOCK = Path(tempfile.gettempdir()) / "awww-picker.pid"
+
+def main():
+    if "--install" in sys.argv:
+        install()
+        return
+
+    # toggle: if already open, close it and exit
+    if LOCK.exists():
+        try:
+            pid = int(LOCK.read_text().strip())
+            os.kill(pid, 15)       # SIGTERM — clean shutdown
+            LOCK.unlink(missing_ok=True)
+            return
+        except (ProcessLookupError, ValueError):
+            LOCK.unlink(missing_ok=True)  # stale lock, continue
+
+    LOCK.write_text(str(os.getpid()))
+    try:
+        walls = sorted(
+            f for f in WALL_DIR.rglob("*")
+            if f.is_file() and f.suffix.lower() in SUPPORTED
+        )
+        if not walls:
+            sys.exit(f"no wallpapers in {WALL_DIR}")
+
+        print(f"{len(walls)} walls", file=sys.stderr)
+        sys.exit(App(walls).run(sys.argv))
+    finally:
+        LOCK.unlink(missing_ok=True)
+
+if __name__ == "__main__":
+    main()
