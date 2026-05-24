@@ -1,0 +1,11 @@
+width=1400
+height=400
+location=center
+show=dmenu
+allow_images=true
+allow_markup=true
+image_size=260
+orientation=horizontal
+halign=center
+no_actions=true
+hide_search=true

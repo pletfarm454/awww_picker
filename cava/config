@@ -1,0 +1,8 @@
+[color]
+gradient = 1
+gradient_count = 2
+gradient_color_1 = '#306F53'
+gradient_color_2 = '#566E5A'
+[input]
+method = pulse
+source = bluez_sink.07_F2_A0_12_F2_E2.a2dp_sink.monitor

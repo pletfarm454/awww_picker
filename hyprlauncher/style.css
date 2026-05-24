@@ -1,0 +1,28 @@
+window {
+    background-color: rgba(0, 0, 0, 0.85); /* Black with 85% transparency */
+    border: 2px solid #00ff00;            /* Bright green border */
+    border-radius: 12px;
+}
+
+#search-entry {
+    background-color: #051005;            /* Dark forest green background */
+    color: #00ff00;                       /* Green text */
+    border: 1px solid #004400;
+    caret-color: #00ff00;                 /* Green blinking cursor */
+}
+
+#app-button {
+    padding: 10px;
+    border-radius: 8px;
+    color: #ffffff;
+}
+
+#app-button:selected {
+    background-color: rgba(0, 255, 0, 0.2); /* Light green glow when selected */
+    border: 1px solid #00ff00;
+}
+
+#app-label {
+    font-family: "JetBrainsMono Nerd Font"; /* Use your Nerd Font */
+    font-weight: bold;
+}

@@ -1,0 +1,79 @@
+@import url('/home/pletfarm/.cache/wal/colors-waybar.css');
+
+* {
+    font-family: monospace;
+    font-size: 13px;
+}
+
+window {
+    background-color: rgba(10, 10, 10, 0.95);
+    border: 2px solid @color1;
+    border-radius: 15px;
+}
+
+#outer-box {
+    margin: 0;
+    padding: 0;
+}
+
+/* Hide search bar entirely */
+#input {
+    min-height: 0;
+    min-width: 0;
+    max-height: 0;
+    max-width: 0;
+    opacity: 0;
+    padding: 0;
+    margin: 0;
+    border: none;
+}
+
+#scroll {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 20px 20px 20px 20px;
+}
+
+#inner-box {
+    margin: 0;
+    padding: 0;
+}
+
+#entry {
+    margin: 0 10px;
+    padding: 10px 10px 8px 10px;
+    opacity: 0.4;
+    transform: scale(0.82);
+    transition: all 0.08s ease-out;
+    border-radius: 14px;
+    background: transparent;
+    border: 2px solid transparent;
+}
+
+#entry:selected {
+    opacity: 1.0;
+    transform: scale(1.12);
+    background: rgba(255, 255, 255, 0.04);
+    border-color: @color1;
+}
+
+#img {
+    border-radius: 10px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+
+#entry:selected #img {
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.75);
+}
+
+#text {
+    color: rgba(255, 255, 255, 0.5);
+    font-size: 11px;
+    margin-top: 8px;
+    text-align: center;
+}
+
+#entry:selected #text {
+    color: @color2;
+    font-weight: bold;
+}
